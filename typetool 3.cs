@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -78,6 +79,16 @@ static class Program
         ApplicationConfiguration.Initialize();
         Application.Run(new TypeToolApplication());
     }
+
+    // Vor einem Neustart freigeben, sonst meldet die neue Instanz "läuft bereits".
+    // Muss auf dem UI-Thread aufgerufen werden (dem Besitzer des Mutex).
+    public static void ReleaseSingleInstanceLock()
+    {
+        if (_mutex == null) return;
+        _mutex.ReleaseMutex();
+        _mutex.Dispose();
+        _mutex = null;
+    }
 }
 
 // APPLICATION CONTEXT
@@ -94,18 +105,22 @@ public class TypeToolApplication : ApplicationContext
     private const int ID_TYPE = 1;
     private const int ID_TOGGLE_ENTER = 2;
 
+    private volatile bool _isTyping;      // verhindert parallele Tipp-Vorgänge
+    private SettingsForm? _settingsForm;  // nur ein Einstellungsfenster gleichzeitig
+
     public TypeToolApplication()
     {
         LoadConfig();
         InitializeTray();
         _hotkeyWindow = new HotkeyWindow(this);
         _notificationForm = new NotificationForm(); // NEU: Initialisieren
+        _ = _notificationForm.Handle;               // Handle auf dem UI-Thread erzeugen
         RegisterHotKeys();
     }
 
     private void InitializeTray()
     {
-        _contextMenu = new ContextMenuStrip();
+        _contextMenu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), ForeColor = Theme.Text };
         UpdateMenu();
 
         Icon customIcon = IconGenerator.CreateDarkIcon();
@@ -117,6 +132,7 @@ public class TypeToolApplication : ApplicationContext
             Visible = true,
             Text = "TypeTool"
         };
+        _trayIcon.DoubleClick += (s, e) => OpenSettings();
         UpdateTrayTooltip();
     }
 
@@ -130,11 +146,14 @@ public class TypeToolApplication : ApplicationContext
     {
         _contextMenu.Items.Clear();
 
-        var itemPreview = new ToolStripMenuItem("Benachrichtigungen", null, (s, e) => TogglePreview()) { Checked = Config.ShowPreviewWindow };
-        var itemEnter = new ToolStripMenuItem("Enter am Ende", null, (s, e) => ToggleEnter()) { Checked = Config.EnterKeyEnabled };
+        // Solange das Einstellungsfenster offen ist, würden Änderungen hier beim Speichern überschrieben
+        bool editable = _settingsForm == null;
 
-        var itemHotkeys = new ToolStripMenuItem("Hotkeys ändern...", null, (s, e) => OpenHotkeySettings());
-        var itemSpeed = new ToolStripMenuItem("Geschwindigkeit...", null, (s, e) => ChangeSpeed());
+        var itemPreview = new ToolStripMenuItem("Benachrichtigungen", null, (s, e) => TogglePreview()) { Checked = Config.ShowPreviewWindow, Enabled = editable };
+        var itemEnter = new ToolStripMenuItem("Enter am Ende", null, (s, e) => ToggleEnter()) { Checked = Config.EnterKeyEnabled, Enabled = editable };
+
+        var itemSettings = new ToolStripMenuItem("Einstellungen...", null, (s, e) => OpenSettings());
+        var itemReload = new ToolStripMenuItem("Hotkeys neu laden", null, (s, e) => RegisterHotKeys()) { Enabled = editable };
 
         var itemRestart = new ToolStripMenuItem("Neustarten", null, (s, e) => RestartApp());
         var itemExit = new ToolStripMenuItem("Beenden", null, (s, e) => ExitApp());
@@ -142,10 +161,9 @@ public class TypeToolApplication : ApplicationContext
         _contextMenu.Items.Add(itemPreview);
         _contextMenu.Items.Add(itemEnter);
         _contextMenu.Items.Add(new ToolStripSeparator());
-        _contextMenu.Items.Add(itemHotkeys);
-        _contextMenu.Items.Add(itemSpeed);
+        _contextMenu.Items.Add(itemSettings);
         _contextMenu.Items.Add(new ToolStripSeparator());
-        _contextMenu.Items.Add(new ToolStripMenuItem("Hotkeys neu laden", null, (s, e) => RegisterHotKeys()));
+        _contextMenu.Items.Add(itemReload);
         _contextMenu.Items.Add(itemRestart);
         _contextMenu.Items.Add(itemExit);
     }
@@ -165,45 +183,64 @@ public class TypeToolApplication : ApplicationContext
         ShowNotification("Einstellung geändert", $"Enter am Ende: {(Config.EnterKeyEnabled ? "AN" : "AUS")}");
     }
 
-    private void ChangeSpeed()
+    private void OpenSettings()
     {
-        using var dialog = new InputDialog("Geschwindigkeit (ms pro Zeichen):", Config.TypingDelayMs.ToString());
-        if (dialog.ShowDialog() == DialogResult.OK)
+        if (_settingsForm != null)
         {
-            if (int.TryParse(dialog.InputValue, out int newDelay) && newDelay >= 0)
-            {
-                Config.TypingDelayMs = newDelay;
-                SaveConfig();
-            }
+            _settingsForm.Activate();
+            return;
         }
-    }
 
-    private void OpenHotkeySettings()
-    {
-        using var form = new HotkeySettingsForm(this);
-        form.Icon = _trayIcon.Icon;
+        // Hotkeys pausieren, damit man im Fenster auch die aktuelle Kombination drücken kann
+        UnregisterHotKeys();
 
-        if (form.ShowDialog() == DialogResult.OK)
+        bool saved = false;
+        using (var form = new SettingsForm(Config))
         {
-            SaveConfig();
-            RegisterHotKeys();
+            _settingsForm = form;
             UpdateMenu();
-            UpdateTrayTooltip();
-            ShowNotification("Info", "Hotkeys erfolgreich gespeichert!");
+            form.Icon = _trayIcon.Icon;
+
+            if (form.ShowDialog() == DialogResult.OK)
+            {
+                form.ApplyTo(Config);
+                SaveConfig();
+                saved = true;
+            }
+            _settingsForm = null;
         }
+
+        bool registered = RegisterHotKeys();
+        UpdateMenu();
+        UpdateTrayTooltip();
+        if (saved && registered) ShowNotification("Gespeichert", "Einstellungen übernommen.");
     }
 
-    public void RegisterHotKeys()
+    private void UnregisterHotKeys()
     {
-        try
-        {
-            NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, ID_TYPE);
-            NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, ID_TOGGLE_ENTER);
+        NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, ID_TYPE);
+        NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, ID_TOGGLE_ENTER);
+    }
 
-            NativeMethods.RegisterHotKey(_hotkeyWindow.Handle, ID_TYPE, (uint)Config.TypingHotkey.FsModifiers, (uint)Config.TypingHotkey.VkCode);
-            NativeMethods.RegisterHotKey(_hotkeyWindow.Handle, ID_TOGGLE_ENTER, (uint)Config.EnterToggleHotkey.FsModifiers, (uint)Config.EnterToggleHotkey.VkCode);
+    public bool RegisterHotKeys()
+    {
+        UnregisterHotKeys();
+
+        var failed = new List<string>();
+        Register(ID_TYPE, Config.TypingHotkey);
+        Register(ID_TOGGLE_ENTER, Config.EnterToggleHotkey);
+
+        if (failed.Count == 0) return true;
+
+        ShowNotification("Hotkey nicht verfügbar",
+            $"Nicht registrierbar (vermutlich belegt): {string.Join(", ", failed)}", 5000);
+        return false;
+
+        void Register(int id, HotkeyDef hotkey)
+        {
+            if (!NativeMethods.RegisterHotKey(_hotkeyWindow.Handle, id, (uint)hotkey.FsModifiers, (uint)hotkey.VkCode))
+                failed.Add(hotkey.ToReadableString());
         }
-        catch { }
     }
 
     public void HandleHotkey(int id)
@@ -221,23 +258,63 @@ public class TypeToolApplication : ApplicationContext
 
     private void StartTypingProcess()
     {
-        if (!WaitForCtrlRelease()) return;
+        if (_isTyping) return;
 
-        if (!Clipboard.ContainsText())
+        string text;
+        try
+        {
+            text = Clipboard.ContainsText() ? Clipboard.GetText().TrimEnd() : "";
+        }
+        catch (ExternalException)
+        {
+            ShowNotification("Fehler", "Zwischenablage ist gerade nicht lesbar.");
+            return;
+        }
+
+        if (text.Length == 0)
         {
             ShowNotification("Fehler", "Zwischenablage ist leer!");
             return;
         }
 
-        string text = Clipboard.GetText();
-        text = text.TrimEnd();
-
-        bool needsWarning = text.Length >= 100;
-
-        if (needsWarning)
+        _isTyping = true;
+        new Thread(() =>
         {
-            ShowNotification("ACHTUNG: Großer Text",
-                $"{text.Length} Zeichen werden getippt.\nDrücke ESC zum Abbrechen (Start in 1.5s)");
+            try
+            {
+                TypeText(text);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Tippen fehlgeschlagen: {ex}");
+            }
+            finally
+            {
+                _isTyping = false;
+            }
+        })
+        { IsBackground = true }.Start();
+    }
+
+    // Läuft im Hintergrund-Thread
+    private void TypeText(string text)
+    {
+        if (!WaitForModifierRelease())
+        {
+            ShowNotification("Abgebrochen", "Die Hotkey-Tasten wurden nicht losgelassen.");
+            return;
+        }
+
+        bool isLong = text.Length >= 100;
+
+        if (isLong)
+        {
+            ShowProgress($"ACHTUNG: {text.Length} Zeichen", "Start in 1,5 s  ·  ESC bricht ab", 0);
+            for (int i = 0; i < 30; i++)
+            {
+                if (EscapePressed()) { ShowNotification("Abgebrochen", "Es wurde nichts getippt."); return; }
+                Thread.Sleep(50);
+            }
         }
         else if (Config.ShowPreviewWindow)
         {
@@ -245,57 +322,63 @@ public class TypeToolApplication : ApplicationContext
             ShowNotification($"Tippe {text.Length} Zeichen", preview);
         }
 
-        new Thread(() =>
+        // Kurz warten, damit das Zielfeld fokussiert ist
+        Thread.Sleep(50);
+
+        var sinceUpdate = Stopwatch.StartNew();
+
+        for (int i = 0; i < text.Length; i++)
         {
-            try
+            if (EscapePressed())
             {
-                if (needsWarning)
-                {
-                    for (int i = 0; i < 30; i++)
-                    {
-                        if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0) return;
-                        Thread.Sleep(50);
-                    }
-                }
-
-                // Kurz warten, damit das Zielfeld fokussiert ist
-                Thread.Sleep(50);
-
-                foreach (char c in text)
-                {
-                    if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0) return;
-
-                    if (c == '\r') continue;
-
-                    // GEÄNDERT (Fix Zeilenumbrüche): "\n" als Unicode-Zeichen über SendInput
-                    // erzeugt in den meisten Textfeldern KEINEN echten Zeilenumbruch.
-                    // Deshalb hier stattdessen einen echten Enter-Tastendruck (VK_RETURN) simulieren.
-                    if (c == '\n')
-                    {
-                        NativeMethods.SendEnterKey();
-                    }
-                    else
-                    {
-                        SendCharByKeyboardAPI(c);
-                    }
-
-                    Thread.Sleep(Config.TypingDelayMs);
-                }
-
-                if (Config.EnterKeyEnabled)
-                {
-                    Thread.Sleep(50);
-                    SendKeys.SendWait("{ENTER}");
-                }
+                if (isLong) ShowNotification("Abgebrochen", $"Bei Zeichen {i} von {text.Length} gestoppt.");
+                return;
             }
-            catch { }
-        }).Start();
+
+            char c = text[i];
+            if (c == '\r') continue;
+
+            // GEÄNDERT (Fix Zeilenumbrüche): "\n" als Unicode-Zeichen über SendInput
+            // erzeugt in den meisten Textfeldern KEINEN echten Zeilenumbruch.
+            // Deshalb hier stattdessen einen echten Enter-Tastendruck (VK_RETURN) simulieren.
+            if (c == '\n')
+            {
+                NativeMethods.SendEnterKey();
+            }
+            else
+            {
+                SendCharByKeyboardAPI(c);
+            }
+
+            if (isLong && sinceUpdate.ElapsedMilliseconds >= 100)
+            {
+                ShowProgress($"Tippe... {i + 1} / {text.Length}", "ESC bricht ab", (i + 1f) / text.Length);
+                sinceUpdate.Restart();
+            }
+
+            Thread.Sleep(Config.TypingDelayMs);
+        }
+
+        if (Config.EnterKeyEnabled)
+        {
+            Thread.Sleep(50);
+            NativeMethods.SendEnterKey();
+        }
+
+        if (isLong) ShowNotification("Fertig", $"{text.Length} Zeichen getippt.");
     }
 
-    private bool WaitForCtrlRelease()
+    private static bool EscapePressed() => IsKeyDown(NativeMethods.VK_ESCAPE);
+
+    private static bool IsKeyDown(int vk) => (NativeMethods.GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    // Wartet auf ALLE Modifier, nicht nur Strg - sonst verfälschen Alt/Shift/Win den Text
+    private static bool WaitForModifierRelease()
     {
         int timeout = 0;
-        while ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0)
+        while (IsKeyDown(NativeMethods.VK_CONTROL) || IsKeyDown(NativeMethods.VK_MENU) ||
+               IsKeyDown(NativeMethods.VK_SHIFT) || IsKeyDown(NativeMethods.VK_LWIN) ||
+               IsKeyDown(NativeMethods.VK_RWIN))
         {
             Thread.Sleep(50);
             timeout += 50;
@@ -305,18 +388,17 @@ public class TypeToolApplication : ApplicationContext
         return true;
     }
 
-    // GEÄNDERT: Nutzt jetzt die neue schnelle Form statt BalloonTips
-    private void ShowNotification(string title, string msg)
+    private void ShowNotification(string title, string msg, int durationMs = 2000)
+        => OnUiThread(() => _notificationForm.ShowMessage(title, msg, durationMs));
+
+    private void ShowProgress(string title, string msg, float progress)
+        => OnUiThread(() => _notificationForm.ShowProgress(title, msg, progress));
+
+    private void OnUiThread(Action action)
     {
-        // Auf UI Thread aufrufen falls nötig
-        if (_notificationForm.InvokeRequired)
-        {
-            _notificationForm.Invoke(new Action(() => _notificationForm.ShowMessage(title, msg)));
-        }
-        else
-        {
-            _notificationForm.ShowMessage(title, msg);
-        }
+        if (_notificationForm.IsDisposed) return;
+        if (_notificationForm.InvokeRequired) _notificationForm.BeginInvoke(action);
+        else action();
     }
 
     // GEÄNDERT (FIX ^/&-Problem):
@@ -339,6 +421,7 @@ public class TypeToolApplication : ApplicationContext
     private void RestartApp()
     {
         _trayIcon.Visible = false;
+        Program.ReleaseSingleInstanceLock();
         Application.Restart();
         Environment.Exit(0);
     }
@@ -431,133 +514,376 @@ public static class IconGenerator
     }
 }
 
-// HOTKEY SETTINGS FORM 
-public class HotkeySettingsForm : Form
+// FARBEN
+static class Theme
 {
-    private TypeToolApplication _app;
-    private Button _btnType;
-    private Button _btnEnter;
-    private Label _lblStatus;
+    public static readonly Color Back = Color.FromArgb(28, 28, 30);
+    public static readonly Color Surface = Color.FromArgb(44, 44, 48);
+    public static readonly Color Hover = Color.FromArgb(58, 58, 64);
+    public static readonly Color Border = Color.FromArgb(72, 72, 78);
+    public static readonly Color Text = Color.FromArgb(240, 240, 242);
+    public static readonly Color Muted = Color.FromArgb(150, 150, 158);
+    public static readonly Color Accent = Color.FromArgb(0, 190, 255); // wie im Icon
+    public static readonly Color Warning = Color.FromArgb(255, 170, 60);
+
+    public static GraphicsPath RoundedRect(RectangleF r, float radius)
+    {
+        float d = radius * 2;
+        var path = new GraphicsPath();
+        path.AddArc(r.X, r.Y, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+}
+
+// DUNKLES TRAY-MENÜ
+class DarkMenuRenderer : ToolStripProfessionalRenderer
+{
+    private class Colors : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground => Theme.Surface;
+        public override Color ImageMarginGradientBegin => Theme.Surface;
+        public override Color ImageMarginGradientMiddle => Theme.Surface;
+        public override Color ImageMarginGradientEnd => Theme.Surface;
+        public override Color MenuBorder => Theme.Border;
+        public override Color MenuItemBorder => Theme.Hover;
+        public override Color MenuItemSelected => Theme.Hover;
+        public override Color SeparatorDark => Theme.Border;
+        public override Color SeparatorLight => Theme.Surface;
+    }
+
+    public DarkMenuRenderer() : base(new Colors()) { RoundedEdges = false; }
+
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        e.TextColor = e.Item.Enabled ? Theme.Text : Theme.Muted;
+        base.OnRenderItemText(e);
+    }
+
+    protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+    {
+        var r = e.ImageRectangle;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using var pen = new Pen(Theme.Accent, Math.Max(2f, r.Width / 8f));
+        e.Graphics.DrawLines(pen, new[]
+        {
+            new PointF(r.Left + r.Width * 0.2f, r.Top + r.Height * 0.52f),
+            new PointF(r.Left + r.Width * 0.42f, r.Top + r.Height * 0.73f),
+            new PointF(r.Left + r.Width * 0.82f, r.Top + r.Height * 0.28f)
+        });
+    }
+}
+
+// SCHALTER (die ganze Zeile ist anklickbar)
+class ToggleSwitch : CheckBox
+{
+    public ToggleSwitch()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        AutoSize = false;
+        Cursor = Cursors.Hand;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Parent?.BackColor ?? Theme.Back);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float s = DeviceDpi / 96f;
+
+        TextRenderer.DrawText(g, Text, Font, ClientRectangle, Theme.Text,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+        var track = new RectangleF(Width - 42 * s, (Height - 20 * s) / 2, 40 * s, 20 * s);
+        using (var path = Theme.RoundedRect(track, track.Height / 2))
+        using (var brush = new SolidBrush(Checked ? Theme.Accent : Theme.Border))
+        {
+            g.FillPath(brush, path);
+            if (Focused && ShowFocusCues)
+            {
+                using var pen = new Pen(Theme.Text, s);
+                g.DrawPath(pen, path);
+            }
+        }
+
+        float knob = 14 * s;
+        float x = Checked ? track.Right - knob - 3 * s : track.Left + 3 * s;
+        g.FillEllipse(Brushes.White, x, track.Top + 3 * s, knob, knob);
+    }
+}
+
+// REGLER (Maus und Pfeiltasten)
+class DarkSlider : Control
+{
+    private int _value;
+    private int _maximum = 100;
+
+    public event EventHandler? ValueChanged;
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public int Maximum
+    {
+        get => _maximum;
+        set { _maximum = Math.Max(1, value); Value = _value; Invalidate(); }
+    }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public int Value
+    {
+        get => _value;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, _maximum);
+            if (clamped == _value) return;
+            _value = clamped;
+            Invalidate();
+            ValueChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    public DarkSlider()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable, true);
+        TabStop = true;
+        Cursor = Cursors.Hand;
+    }
+
+    private float Knob => 16 * DeviceDpi / 96f;
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Parent?.BackColor ?? Theme.Back);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        float s = DeviceDpi / 96f;
+        float x = (Width - Knob) * _value / _maximum;
+        var track = new RectangleF(Knob / 2, Height / 2f - 2 * s, Width - Knob, 4 * s);
+
+        using var back = new SolidBrush(Theme.Border);
+        using var accent = new SolidBrush(Theme.Accent);
+        g.FillRectangle(back, track);
+        g.FillRectangle(accent, track.X, track.Y, x, track.Height);
+        g.FillEllipse(Focused ? accent : Brushes.White, x, (Height - Knob) / 2, Knob, Knob);
+    }
+
+    private void SetFromMouse(int mouseX)
+        => Value = (int)Math.Round((mouseX - Knob / 2) / (Width - Knob) * _maximum);
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left) return;
+        Focus();
+        SetFromMouse(e.X);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (e.Button == MouseButtons.Left) SetFromMouse(e.X);
+    }
+
+    protected override bool IsInputKey(Keys keyData)
+        => keyData is Keys.Left or Keys.Right or Keys.Home or Keys.End || base.IsInputKey(keyData);
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Left) Value--;
+        else if (e.KeyCode == Keys.Right) Value++;
+        else if (e.KeyCode == Keys.Home) Value = 0;
+        else if (e.KeyCode == Keys.End) Value = _maximum;
+    }
+
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+}
+
+// EINSTELLUNGSFENSTER
+public class SettingsForm : Form
+{
+    private const string Hint = "Zum Ändern eines Hotkeys darauf klicken.";
+
+    private readonly Button _btnType;
+    private readonly Button _btnEnter;
+    private readonly Label _lblStatus;
+    private readonly DarkSlider _slider;
+    private readonly ToggleSwitch _swEnter;
+    private readonly ToggleSwitch _swNotify;
 
     private HotkeyDef _tempType;
     private HotkeyDef _tempEnter;
+    private Button? _activeButton = null; // != null: wartet auf Tastenkombination
 
-    private bool _listening = false;
-    private Button? _activeButton = null;
-
-    public HotkeySettingsForm(TypeToolApplication app)
+    public SettingsForm(AppConfig config)
     {
-        _app = app;
-        _tempType = new HotkeyDef(app.Config.TypingHotkey.FsModifiers, app.Config.TypingHotkey.VkCode);
-        _tempEnter = new HotkeyDef(app.Config.EnterToggleHotkey.FsModifiers, app.Config.EnterToggleHotkey.VkCode);
+        _tempType = new HotkeyDef(config.TypingHotkey.FsModifiers, config.TypingHotkey.VkCode);
+        _tempEnter = new HotkeyDef(config.EnterToggleHotkey.FsModifiers, config.EnterToggleHotkey.VkCode);
 
-        this.Text = "Hotkeys anpassen";
-        this.Size = new Size(350, 220);
-        this.FormBorderStyle = FormBorderStyle.FixedDialog;
-        this.MaximizeBox = false;
-        this.MinimizeBox = false;
-        this.StartPosition = FormStartPosition.CenterScreen;
-        this.KeyPreview = true;
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96f, 96f);
+        AutoScaleMode = AutoScaleMode.Dpi;
 
-        var lbl1 = new Label { Text = "Hotkey zum Tippen:", Left = 20, Top = 20, AutoSize = true };
-        _btnType = new Button { Text = _tempType.ToReadableString(), Left = 150, Top = 15, Width = 150 };
+        Text = "TypeTool Einstellungen";
+        Font = new Font("Segoe UI", 9.5f);
+        BackColor = Theme.Back;
+        ForeColor = Theme.Text;
+        ClientSize = new Size(420, 400);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+
+        AddSection("HOTKEYS", 18);
+        AddLabel("Text tippen", 48);
+        _btnType = AddButton(_tempType.ToReadableString(), 210, 42, 186);
         _btnType.Click += (s, e) => StartListening(_btnType);
 
-        var lbl2 = new Label { Text = "Hotkey für Enter:", Left = 20, Top = 60, AutoSize = true };
-        _btnEnter = new Button { Text = _tempEnter.ToReadableString(), Left = 150, Top = 55, Width = 150 };
+        AddLabel("\"Enter am Ende\" an/aus", 88);
+        _btnEnter = AddButton(_tempEnter.ToReadableString(), 210, 82, 186);
         _btnEnter.Click += (s, e) => StartListening(_btnEnter);
 
-        _lblStatus = new Label { Text = "Klicke auf einen Button zum Ändern...", Left = 20, Top = 100, Width = 300, ForeColor = Color.Gray };
+        AddSection("TIPPEN", 134);
+        AddLabel("Pause pro Zeichen", 162);
+        var lblSpeed = new Label { Left = 296, Top = 162, Width = 100, Height = 22, TextAlign = ContentAlignment.TopRight, ForeColor = Theme.Accent };
+        _slider = new DarkSlider { Left = 20, Top = 188, Width = 380, Height = 24 };
+        _slider.Maximum = Math.Max(100, config.TypingDelayMs);
+        _slider.Value = config.TypingDelayMs;
+        _slider.ValueChanged += (s, e) => lblSpeed.Text = $"{_slider.Value} ms";
+        lblSpeed.Text = $"{_slider.Value} ms";
 
-        var btnSave = new Button { Text = "Speichern", Left = 180, Top = 140, DialogResult = DialogResult.OK };
-        var btnCancel = new Button { Text = "Abbrechen", Left = 90, Top = 140, DialogResult = DialogResult.Cancel };
+        _swEnter = new ToggleSwitch { Text = "Enter am Ende drücken", Left = 24, Top = 228, Width = 372, Height = 28, Checked = config.EnterKeyEnabled };
+        _swNotify = new ToggleSwitch { Text = "Benachrichtigungen anzeigen", Left = 24, Top = 264, Width = 372, Height = 28, Checked = config.ShowPreviewWindow };
 
-        btnSave.Click += (s, e) => ApplyChanges();
+        _lblStatus = new Label { Text = Hint, Left = 24, Top = 310, Width = 372, Height = 22, ForeColor = Theme.Muted };
 
-        this.Controls.AddRange(new Control[] { lbl1, _btnType, lbl2, _btnEnter, _lblStatus, btnSave, btnCancel });
+        var btnCancel = AddButton("Abbrechen", 180, 348, 104);
+        btnCancel.DialogResult = DialogResult.Cancel;
+        var btnSave = AddButton("Speichern", 292, 348, 104);
+        btnSave.DialogResult = DialogResult.OK;
+        btnSave.BackColor = Theme.Accent;
+        btnSave.ForeColor = Color.Black;
+        btnSave.FlatAppearance.BorderColor = Theme.Accent;
+        btnSave.FlatAppearance.MouseOverBackColor = Color.FromArgb(80, 210, 255);
 
-        this.KeyDown += OnKeyDown;
+        Controls.AddRange(new Control[] { lblSpeed, _slider, _swEnter, _swNotify, _lblStatus });
+
+        // Tab-Reihenfolge von oben nach unten
+        int tab = 0;
+        foreach (var control in new Control[] { _btnType, _btnEnter, _slider, _swEnter, _swNotify, btnCancel, btnSave })
+            control.TabIndex = tab++;
+
+        AcceptButton = btnSave;
+        CancelButton = btnCancel;
+        ResumeLayout(false);
+        PerformLayout();
+    }
+
+    public void ApplyTo(AppConfig config)
+    {
+        config.TypingHotkey = _tempType;
+        config.EnterToggleHotkey = _tempEnter;
+        config.TypingDelayMs = _slider.Value;
+        config.EnterKeyEnabled = _swEnter.Checked;
+        config.ShowPreviewWindow = _swNotify.Checked;
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int dark = 1; // dunkle Titelleiste
+        NativeMethods.DwmSetWindowAttribute(Handle, NativeMethods.DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+    }
+
+    private void AddSection(string text, int top)
+        => Controls.Add(new Label { Text = text, Left = 24, Top = top, AutoSize = true, ForeColor = Theme.Muted, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) });
+
+    private void AddLabel(string text, int top)
+        => Controls.Add(new Label { Text = text, Left = 24, Top = top, AutoSize = true });
+
+    private Button AddButton(string text, int left, int top, int width)
+    {
+        var button = new Button
+        {
+            Text = text,
+            Left = left,
+            Top = top,
+            Width = width,
+            Height = 32,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Theme.Surface,
+            ForeColor = Theme.Text,
+            Cursor = Cursors.Hand,
+            UseVisualStyleBackColor = false
+        };
+        button.FlatAppearance.BorderColor = Theme.Border;
+        button.FlatAppearance.MouseOverBackColor = Theme.Hover;
+        Controls.Add(button);
+        return button;
     }
 
     private void StartListening(Button btn)
     {
-        _listening = true;
+        StopListening();
         _activeButton = btn;
-        _lblStatus.Text = "Drücke jetzt die neue Tastenkombination...";
-        _lblStatus.ForeColor = Color.Red;
         btn.Text = "Drücken...";
+        btn.FlatAppearance.BorderColor = Theme.Accent;
+        SetStatus("Neue Tastenkombination drücken (ESC bricht ab).", Theme.Accent);
     }
 
-    private void OnKeyDown(object? sender, KeyEventArgs e)
+    private void StopListening()
     {
-        if (!_listening || _activeButton == null) return;
+        if (_activeButton == null) return;
+        _activeButton.FlatAppearance.BorderColor = Theme.Border;
+        _activeButton = null;
+        _btnType.Text = _tempType.ToReadableString();
+        _btnEnter.Text = _tempEnter.ToReadableString();
+        SetStatus(Hint, Theme.Muted);
+    }
 
-        if (e.KeyCode == Keys.ControlKey || e.KeyCode == Keys.ShiftKey || e.KeyCode == Keys.Menu) return;
+    private void SetStatus(string text, Color color)
+    {
+        _lblStatus.Text = text;
+        _lblStatus.ForeColor = color;
+    }
+
+    // ProcessCmdKey statt KeyDown: bekommt auch Enter, Leertaste, Pfeiltasten usw.
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (_activeButton == null) return base.ProcessCmdKey(ref msg, keyData);
+
+        Keys key = keyData & Keys.KeyCode;
+        if (key is Keys.ControlKey or Keys.ShiftKey or Keys.Menu or Keys.LWin or Keys.RWin) return true;
+
+        if (keyData == Keys.Escape)
+        {
+            StopListening();
+            return true;
+        }
 
         int mods = 0;
-        if (e.Control) mods |= 2;
-        if (e.Alt) mods |= 1;
-        if (e.Shift) mods |= 4;
+        if ((keyData & Keys.Control) != 0) mods |= 2;
+        if ((keyData & Keys.Alt) != 0) mods |= 1;
+        if ((keyData & Keys.Shift) != 0) mods |= 4;
 
-        int vk = (int)e.KeyCode;
+        var newDef = new HotkeyDef(mods, (int)key);
+        var other = _activeButton == _btnType ? _tempEnter : _tempType;
 
-        var newDef = new HotkeyDef(mods, vk);
-
-        if (_activeButton == _btnType)
+        if (newDef.FsModifiers == other.FsModifiers && newDef.VkCode == other.VkCode)
         {
-            _tempType = newDef;
-            _btnType.Text = newDef.ToReadableString();
-        }
-        else if (_activeButton == _btnEnter)
-        {
-            _tempEnter = newDef;
-            _btnEnter.Text = newDef.ToReadableString();
+            SetStatus("Diese Kombination ist schon vergeben.", Theme.Warning);
+            return true;
         }
 
-        _listening = false;
-        _activeButton = null;
-        _lblStatus.Text = "Klicke auf einen Button zum Ändern...";
-        _lblStatus.ForeColor = Color.Gray;
+        if (_activeButton == _btnType) _tempType = newDef;
+        else _tempEnter = newDef;
 
-        e.SuppressKeyPress = true;
-    }
-
-    private void ApplyChanges()
-    {
-        _app.Config.TypingHotkey = _tempType;
-        _app.Config.EnterToggleHotkey = _tempEnter;
-    }
-}
-
-// INPUT DIALOG
-public class InputDialog : Form
-{
-    public string InputValue { get; private set; } = "";
-    private TextBox _txtInput;
-
-    public InputDialog(string title, string defaultVal)
-    {
-        this.Text = "Einstellung";
-        this.Size = new Size(300, 150);
-        this.StartPosition = FormStartPosition.CenterScreen;
-        this.FormBorderStyle = FormBorderStyle.FixedDialog;
-        this.MaximizeBox = false;
-        this.MinimizeBox = false;
-
-        var lbl = new Label { Text = title, Left = 10, Top = 10, Width = 260 };
-        _txtInput = new TextBox { Text = defaultVal, Left = 10, Top = 40, Width = 260 };
-        var btnOk = new Button { Text = "OK", Left = 190, Top = 70, DialogResult = DialogResult.OK };
-        var btnCancel = new Button { Text = "Abbrechen", Left = 100, Top = 70, DialogResult = DialogResult.Cancel };
-
-        this.Controls.AddRange(new Control[] { lbl, _txtInput, btnOk, btnCancel });
-        this.AcceptButton = btnOk;
-        this.CancelButton = btnCancel;
-    }
-
-    protected override void OnFormClosing(FormClosingEventArgs e)
-    {
-        InputValue = _txtInput.Text;
-        base.OnFormClosing(e);
+        StopListening();
+        return true;
     }
 }
 
@@ -584,68 +910,137 @@ public class HotkeyWindow : Form
 // NEW: CUSTOM NOTIFICATION FORM (Fix for lag)
 public class NotificationForm : Form
 {
-    private Label _lblTitle;
-    private Label _lblText;
-    private System.Windows.Forms.Timer _timer;
+    private const double FadeStep = 0.12;
+
+    private string _title = "";
+    private string _message = "";
+    private float _progress = -1; // < 0: kein Fortschrittsbalken
+    private bool _fadingOut;
+
+    private readonly Font _titleFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+    private readonly Font _textFont = new Font("Segoe UI", 9f);
+    private readonly Timer _hideTimer = new Timer();
+    private readonly Timer _fadeTimer = new Timer { Interval = 15 };
 
     public NotificationForm()
     {
-        this.FormBorderStyle = FormBorderStyle.None;
-        this.ShowInTaskbar = false;
-        this.TopMost = true;
-        this.Size = new Size(300, 80);
-        this.BackColor = Color.FromArgb(40, 40, 40);
-        this.DoubleBuffered = true;
+        FormBorderStyle = FormBorderStyle.None;
+        // Kein "ShowInTaskbar = false": das kann beim Erzeugen des Fensters in eine Endlosschleife
+        // laufen (Stapelüberlauf). TOOLWINDOW in CreateParams blendet die Taskleiste ebenso aus.
+        StartPosition = FormStartPosition.Manual;
+        AutoScaleMode = AutoScaleMode.None;
+        BackColor = Theme.Surface;
+        DoubleBuffered = true;
 
-        _lblTitle = new Label
+        _hideTimer.Tick += (s, e) =>
         {
-            Left = 10,
-            Top = 5,
-            Width = 280,
-            Height = 20,
-            ForeColor = Color.FromArgb(0, 190, 255),
-            Font = new Font("Segoe UI", 9, FontStyle.Bold),
-            Text = "Info"
+            _hideTimer.Stop();
+            _fadingOut = true;
+            _fadeTimer.Start();
         };
-
-        _lblText = new Label
-        {
-            Left = 10,
-            Top = 30,
-            Width = 280,
-            Height = 40,
-            ForeColor = Color.White,
-            Font = new Font("Segoe UI", 9, FontStyle.Regular),
-            Text = "...",
-            TextAlign = ContentAlignment.TopLeft
-        };
-
-        _timer = new System.Windows.Forms.Timer { Interval = 2000 };
-        _timer.Tick += (s, e) => this.Hide();
-
-        this.Controls.Add(_lblTitle);
-        this.Controls.Add(_lblText);
+        _fadeTimer.Tick += (s, e) => Fade();
     }
 
     // Prevents the form from stealing focus
     protected override bool ShowWithoutActivation => true;
 
-    public void ShowMessage(string title, string message)
+    protected override CreateParams CreateParams
     {
-        _lblTitle.Text = title;
-        _lblText.Text = message;
-
-        Rectangle workingArea = Screen.PrimaryScreen.WorkingArea;
-        this.Location = new Point(workingArea.Right - this.Width - 10, workingArea.Bottom - this.Height - 10);
-
-        if (!this.Visible)
+        get
         {
-            this.Show();
+            var cp = base.CreateParams;
+            cp.ExStyle &= ~0x00040000; // APPWINDOW entfernen (kein Taskleisten-Eintrag)
+            cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008; // NOACTIVATE, TOOLWINDOW, TOPMOST
+            return cp;
         }
+    }
 
-        // Timer reset
-        _timer.Stop();
-        _timer.Start();
+    protected override void WndProc(ref Message m)
+    {
+        // Auch ein Klick auf die Meldung darf dem Zielfenster den Fokus nicht nehmen
+        if (m.Msg == 0x0021) { m.Result = 3; return; } // WM_MOUSEACTIVATE -> MA_NOACTIVATE
+        base.WndProc(ref m);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int round = 2; // runde Ecken (ab Windows 11, sonst ohne Wirkung)
+        NativeMethods.DwmSetWindowAttribute(Handle, NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
+    }
+
+    public void ShowMessage(string title, string message, int durationMs = 2000)
+    {
+        Present(title, message, -1);
+        _hideTimer.Interval = durationMs;
+        _hideTimer.Start();
+    }
+
+    // Bleibt stehen, bis eine normale Meldung folgt
+    public void ShowProgress(string title, string message, float progress)
+        => Present(title, message, Math.Clamp(progress, 0, 1));
+
+    private void Present(string title, string message, float progress)
+    {
+        _title = title;
+        _message = message;
+        _progress = progress;
+        _hideTimer.Stop();
+        _fadingOut = false;
+
+        float s = DeviceDpi / 96f;
+        Size = new Size((int)(340 * s), (int)(88 * s));
+        Rectangle area = Screen.PrimaryScreen!.WorkingArea;
+        Location = new Point(area.Right - Width - (int)(12 * s), area.Bottom - Height - (int)(12 * s));
+
+        if (!Visible)
+        {
+            Opacity = 0;
+            Show();
+        }
+        if (Opacity < 1) _fadeTimer.Start();
+        Invalidate();
+    }
+
+    private void Fade()
+    {
+        if (_fadingOut)
+        {
+            Opacity = Math.Max(0, Opacity - FadeStep);
+            if (Opacity > 0) return;
+            Hide();
+        }
+        else
+        {
+            Opacity = Math.Min(1, Opacity + FadeStep);
+            if (Opacity < 1) return;
+        }
+        _fadeTimer.Stop();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        float s = DeviceDpi / 96f;
+        int S(int v) => (int)(v * s);
+
+        using var accent = new SolidBrush(Theme.Accent);
+        g.FillRectangle(accent, 0, 0, S(4), Height);
+
+        // NoPrefix: "&" aus der Zwischenablage soll sichtbar bleiben
+        TextRenderer.DrawText(g, _title, _titleFont, new Rectangle(S(16), S(10), Width - S(28), S(22)), Theme.Accent,
+            TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        TextRenderer.DrawText(g, _message, _textFont, new Rectangle(S(16), S(36), Width - S(28), S(36)), Theme.Text,
+            TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak |
+            TextFormatFlags.TextBoxControl | TextFormatFlags.EndEllipsis);
+
+        if (_progress >= 0)
+        {
+            var track = new Rectangle(S(16), Height - S(12), Width - S(32), S(4));
+            using var back = new SolidBrush(Theme.Border);
+            g.FillRectangle(back, track);
+            g.FillRectangle(accent, track.X, track.Y, (int)(track.Width * _progress), track.Height);
+        }
     }
 }
 
@@ -656,6 +1051,16 @@ static class NativeMethods
     public const int MOD_CONTROL = 0x0002;
     public const int VK_CONTROL = 0x11;
     public const int VK_ESCAPE = 0x1B;
+    public const int VK_SHIFT = 0x10;
+    public const int VK_MENU = 0x12; // Alt
+    public const int VK_LWIN = 0x5B;
+    public const int VK_RWIN = 0x5C;
+
+    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
     private const int INPUT_KEYBOARD = 1;
     private const uint KEYEVENTF_UNICODE = 0x0004;
