@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
@@ -16,8 +17,17 @@ public class AppConfig
     public bool ShowPreviewWindow { get; set; } = true;
     public int TypingDelayMs { get; set; } = 1; // Standard 1ms
 
+    // Remote-Modus: echte Tastenanschläge (Scan-Code + Shift/AltGr) statt Unicode-Zeichen.
+    // Nötig für Datto RMM Web Remote & Co., die nur physische Tasten weiterreichen.
+    public bool RemoteMode { get; set; } = false;
+
+    // Automatisch Remote-Modus, wenn das aktive Browserfenster eine dieser Adressen zeigt
+    public bool AutoDetectRemote { get; set; } = true;
+    public List<string> RemoteUrlPatterns { get; set; } = new() { "rmm.datto.com/web-remote" };
+
     public HotkeyDef TypingHotkey { get; set; } = new HotkeyDef(2, 66); // Strg+B
     public HotkeyDef EnterToggleHotkey { get; set; } = new HotkeyDef(3, 66); // Strg+Alt+B
+    public HotkeyDef RemoteToggleHotkey { get; set; } = new HotkeyDef(3, 82); // Strg+Alt+R
 }
 
 public class HotkeyDef
@@ -104,6 +114,7 @@ public class TypeToolApplication : ApplicationContext
 
     private const int ID_TYPE = 1;
     private const int ID_TOGGLE_ENTER = 2;
+    private const int ID_TOGGLE_REMOTE = 3;
 
     private volatile bool _isTyping;      // verhindert parallele Tipp-Vorgänge
     private SettingsForm? _settingsForm;  // nur ein Einstellungsfenster gleichzeitig
@@ -151,6 +162,7 @@ public class TypeToolApplication : ApplicationContext
 
         var itemPreview = new ToolStripMenuItem("Benachrichtigungen", null, (s, e) => TogglePreview()) { Checked = Config.ShowPreviewWindow, Enabled = editable };
         var itemEnter = new ToolStripMenuItem("Enter am Ende", null, (s, e) => ToggleEnter()) { Checked = Config.EnterKeyEnabled, Enabled = editable };
+        var itemRemote = new ToolStripMenuItem($"Remote-Modus immer an ({Config.RemoteToggleHotkey.ToReadableString()})", null, (s, e) => ToggleRemote()) { Checked = Config.RemoteMode, Enabled = editable };
 
         var itemSettings = new ToolStripMenuItem("Einstellungen...", null, (s, e) => OpenSettings());
         var itemReload = new ToolStripMenuItem("Hotkeys neu laden", null, (s, e) => RegisterHotKeys()) { Enabled = editable };
@@ -160,6 +172,7 @@ public class TypeToolApplication : ApplicationContext
 
         _contextMenu.Items.Add(itemPreview);
         _contextMenu.Items.Add(itemEnter);
+        _contextMenu.Items.Add(itemRemote);
         _contextMenu.Items.Add(new ToolStripSeparator());
         _contextMenu.Items.Add(itemSettings);
         _contextMenu.Items.Add(new ToolStripSeparator());
@@ -181,6 +194,14 @@ public class TypeToolApplication : ApplicationContext
         SaveConfig();
         UpdateMenu();
         ShowNotification("Einstellung geändert", $"Enter am Ende: {(Config.EnterKeyEnabled ? "AN" : "AUS")}");
+    }
+
+    private void ToggleRemote()
+    {
+        Config.RemoteMode = !Config.RemoteMode;
+        SaveConfig();
+        UpdateMenu();
+        ShowNotification("Einstellung geändert", $"Remote-Modus: {(Config.RemoteMode ? "AN" : "AUS")}");
     }
 
     private void OpenSettings()
@@ -220,6 +241,7 @@ public class TypeToolApplication : ApplicationContext
     {
         NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, ID_TYPE);
         NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, ID_TOGGLE_ENTER);
+        NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, ID_TOGGLE_REMOTE);
     }
 
     public bool RegisterHotKeys()
@@ -229,6 +251,7 @@ public class TypeToolApplication : ApplicationContext
         var failed = new List<string>();
         Register(ID_TYPE, Config.TypingHotkey);
         Register(ID_TOGGLE_ENTER, Config.EnterToggleHotkey);
+        Register(ID_TOGGLE_REMOTE, Config.RemoteToggleHotkey);
 
         if (failed.Count == 0) return true;
 
@@ -252,6 +275,9 @@ public class TypeToolApplication : ApplicationContext
                 break;
             case ID_TOGGLE_ENTER:
                 ToggleEnter();
+                break;
+            case ID_TOGGLE_REMOTE:
+                ToggleRemote();
                 break;
         }
     }
@@ -307,9 +333,14 @@ public class TypeToolApplication : ApplicationContext
 
         bool isLong = text.Length >= 100;
 
+        // Remote-Modus: dauerhaft eingeschaltet oder Datto Web Remote im aktiven Fenster erkannt
+        bool remote = Config.RemoteMode ||
+                      (Config.AutoDetectRemote && RemoteDetector.IsRemoteForeground(Config.RemoteUrlPatterns));
+        string modeTag = remote ? " (Remote)" : "";
+
         if (isLong)
         {
-            ShowProgress($"ACHTUNG: {text.Length} Zeichen", "Start in 1,5 s  ·  ESC bricht ab", 0);
+            ShowProgress($"ACHTUNG: {text.Length} Zeichen{modeTag}", "Start in 1,5 s  ·  ESC bricht ab", 0);
             for (int i = 0; i < 30; i++)
             {
                 if (EscapePressed()) { ShowNotification("Abgebrochen", "Es wurde nichts getippt."); return; }
@@ -319,11 +350,14 @@ public class TypeToolApplication : ApplicationContext
         else if (Config.ShowPreviewWindow)
         {
             string preview = text.Length > 60 ? text.Substring(0, 60) + "..." : text;
-            ShowNotification($"Tippe {text.Length} Zeichen", preview);
+            ShowNotification($"Tippe {text.Length} Zeichen{modeTag}", preview);
         }
 
         // Kurz warten, damit das Zielfeld fokussiert ist
         Thread.Sleep(50);
+
+        // Layout des Zielfensters (nicht von TypeTool) für den Remote-Modus
+        IntPtr layout = remote ? NativeMethods.GetForegroundKeyboardLayout() : IntPtr.Zero;
 
         var sinceUpdate = Stopwatch.StartNew();
 
@@ -344,6 +378,12 @@ public class TypeToolApplication : ApplicationContext
             if (c == '\n')
             {
                 NativeMethods.SendEnterKey();
+            }
+            else if (remote)
+            {
+                // Zeichen ohne eigene Taste im Layout (z.B. "é", Emojis) -> Unicode-Fallback
+                if (!NativeMethods.SendCharAsKeystrokes(c, layout))
+                    SendCharByKeyboardAPI(c);
             }
             else
             {
@@ -455,6 +495,48 @@ public class TypeToolApplication : ApplicationContext
             File.WriteAllText(ConfigFile, json);
         }
         catch { }
+    }
+}
+
+// ERKENNUNG DATTO WEB REMOTE
+// Der Chrome-Fenstertitel enthält nur "HOST Benutzer", nicht "Datto". Deshalb wird per
+// UI Automation die Adresszeile des aktiven Browserfensters gelesen (~25 ms).
+static class RemoteDetector
+{
+    private static readonly string[] Browsers = { "chrome", "msedge", "brave", "opera", "vivaldi", "firefox" };
+
+    public static bool IsRemoteForeground(IEnumerable<string> urlPatterns)
+    {
+        try
+        {
+            IntPtr hwnd = NativeMethods.GetForegroundWindowHandle();
+            if (hwnd == IntPtr.Zero) return false;
+
+            NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+            using var proc = Process.GetProcessById((int)pid);
+            if (!Browsers.Contains(proc.ProcessName.ToLowerInvariant())) return false;
+
+            string url = ReadAddressBar(hwnd);
+            return urlPatterns.Any(p => !string.IsNullOrWhiteSpace(p) &&
+                                        url.Contains(p, StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Remote-Erkennung fehlgeschlagen: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static string ReadAddressBar(IntPtr hwnd)
+    {
+        var root = System.Windows.Automation.AutomationElement.FromHandle(hwnd);
+        var cond = new System.Windows.Automation.PropertyCondition(
+            System.Windows.Automation.AutomationElement.ControlTypeProperty,
+            System.Windows.Automation.ControlType.Edit);
+        // Die Adresszeile ist das erste Eingabefeld im Browser-Rahmen
+        var edit = root.FindFirst(System.Windows.Automation.TreeScope.Descendants, cond);
+        if (edit == null) return "";
+        return edit.GetCurrentPropertyValue(System.Windows.Automation.ValuePattern.ValueProperty) as string ?? "";
     }
 }
 
@@ -714,6 +796,10 @@ public class SettingsForm : Form
     private readonly DarkSlider _slider;
     private readonly ToggleSwitch _swEnter;
     private readonly ToggleSwitch _swNotify;
+    private readonly ToggleSwitch _swRemote;
+    private readonly ToggleSwitch _swAuto;
+    private readonly Button _btnRemote;
+    private HotkeyDef _tempRemote;
 
     private HotkeyDef _tempType;
     private HotkeyDef _tempEnter;
@@ -723,6 +809,7 @@ public class SettingsForm : Form
     {
         _tempType = new HotkeyDef(config.TypingHotkey.FsModifiers, config.TypingHotkey.VkCode);
         _tempEnter = new HotkeyDef(config.EnterToggleHotkey.FsModifiers, config.EnterToggleHotkey.VkCode);
+        _tempRemote = new HotkeyDef(config.RemoteToggleHotkey.FsModifiers, config.RemoteToggleHotkey.VkCode);
 
         SuspendLayout();
         AutoScaleDimensions = new SizeF(96f, 96f);
@@ -732,7 +819,7 @@ public class SettingsForm : Form
         Font = new Font("Segoe UI", 9.5f);
         BackColor = Theme.Back;
         ForeColor = Theme.Text;
-        ClientSize = new Size(420, 400);
+        ClientSize = new Size(420, 512);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -747,34 +834,41 @@ public class SettingsForm : Form
         _btnEnter = AddButton(_tempEnter.ToReadableString(), 210, 82, 186);
         _btnEnter.Click += (s, e) => StartListening(_btnEnter);
 
-        AddSection("TIPPEN", 134);
-        AddLabel("Pause pro Zeichen", 162);
-        var lblSpeed = new Label { Left = 296, Top = 162, Width = 100, Height = 22, TextAlign = ContentAlignment.TopRight, ForeColor = Theme.Accent };
-        _slider = new DarkSlider { Left = 20, Top = 188, Width = 380, Height = 24 };
+        AddLabel("Remote-Modus an/aus", 128);
+        _btnRemote = AddButton(_tempRemote.ToReadableString(), 210, 122, 186);
+        _btnRemote.Click += (s, e) => StartListening(_btnRemote);
+
+        AddSection("TIPPEN", 174);
+        AddLabel("Pause pro Zeichen", 202);
+        var lblSpeed = new Label { Left = 296, Top = 202, Width = 100, Height = 22, TextAlign = ContentAlignment.TopRight, ForeColor = Theme.Accent };
+        _slider = new DarkSlider { Left = 20, Top = 228, Width = 380, Height = 24 };
         _slider.Maximum = Math.Max(100, config.TypingDelayMs);
         _slider.Value = config.TypingDelayMs;
         _slider.ValueChanged += (s, e) => lblSpeed.Text = $"{_slider.Value} ms";
         lblSpeed.Text = $"{_slider.Value} ms";
 
-        _swEnter = new ToggleSwitch { Text = "Enter am Ende drücken", Left = 24, Top = 228, Width = 372, Height = 28, Checked = config.EnterKeyEnabled };
-        _swNotify = new ToggleSwitch { Text = "Benachrichtigungen anzeigen", Left = 24, Top = 264, Width = 372, Height = 28, Checked = config.ShowPreviewWindow };
+        _swEnter = new ToggleSwitch { Text = "Enter am Ende drücken", Left = 24, Top = 268, Width = 372, Height = 28, Checked = config.EnterKeyEnabled };
+        _swNotify = new ToggleSwitch { Text = "Benachrichtigungen anzeigen", Left = 24, Top = 304, Width = 372, Height = 28, Checked = config.ShowPreviewWindow };
 
-        _lblStatus = new Label { Text = Hint, Left = 24, Top = 310, Width = 372, Height = 22, ForeColor = Theme.Muted };
+        _swRemote = new ToggleSwitch { Text = "Remote-Modus immer an", Left = 24, Top = 340, Width = 372, Height = 28, Checked = config.RemoteMode };
+        _swAuto = new ToggleSwitch { Text = "Datto Web Remote automatisch erkennen", Left = 24, Top = 376, Width = 372, Height = 28, Checked = config.AutoDetectRemote };
 
-        var btnCancel = AddButton("Abbrechen", 180, 348, 104);
+        _lblStatus = new Label { Text = Hint, Left = 24, Top = 422, Width = 372, Height = 22, ForeColor = Theme.Muted };
+
+        var btnCancel = AddButton("Abbrechen", 180, 460, 104);
         btnCancel.DialogResult = DialogResult.Cancel;
-        var btnSave = AddButton("Speichern", 292, 348, 104);
+        var btnSave = AddButton("Speichern", 292, 460, 104);
         btnSave.DialogResult = DialogResult.OK;
         btnSave.BackColor = Theme.Accent;
         btnSave.ForeColor = Color.Black;
         btnSave.FlatAppearance.BorderColor = Theme.Accent;
         btnSave.FlatAppearance.MouseOverBackColor = Color.FromArgb(80, 210, 255);
 
-        Controls.AddRange(new Control[] { lblSpeed, _slider, _swEnter, _swNotify, _lblStatus });
+        Controls.AddRange(new Control[] { lblSpeed, _slider, _swEnter, _swNotify, _swRemote, _swAuto, _lblStatus });
 
         // Tab-Reihenfolge von oben nach unten
         int tab = 0;
-        foreach (var control in new Control[] { _btnType, _btnEnter, _slider, _swEnter, _swNotify, btnCancel, btnSave })
+        foreach (var control in new Control[] { _btnType, _btnEnter, _btnRemote, _slider, _swEnter, _swNotify, _swRemote, _swAuto, btnCancel, btnSave })
             control.TabIndex = tab++;
 
         AcceptButton = btnSave;
@@ -790,6 +884,9 @@ public class SettingsForm : Form
         config.TypingDelayMs = _slider.Value;
         config.EnterKeyEnabled = _swEnter.Checked;
         config.ShowPreviewWindow = _swNotify.Checked;
+        config.RemoteMode = _swRemote.Checked;
+        config.AutoDetectRemote = _swAuto.Checked;
+        config.RemoteToggleHotkey = _tempRemote;
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -842,6 +939,7 @@ public class SettingsForm : Form
         _activeButton = null;
         _btnType.Text = _tempType.ToReadableString();
         _btnEnter.Text = _tempEnter.ToReadableString();
+        _btnRemote.Text = _tempRemote.ToReadableString();
         SetStatus(Hint, Theme.Muted);
     }
 
@@ -871,16 +969,20 @@ public class SettingsForm : Form
         if ((keyData & Keys.Shift) != 0) mods |= 4;
 
         var newDef = new HotkeyDef(mods, (int)key);
-        var other = _activeButton == _btnType ? _tempEnter : _tempType;
+        var others = new List<HotkeyDef>();
+        if (_activeButton != _btnType) others.Add(_tempType);
+        if (_activeButton != _btnEnter) others.Add(_tempEnter);
+        if (_activeButton != _btnRemote) others.Add(_tempRemote);
 
-        if (newDef.FsModifiers == other.FsModifiers && newDef.VkCode == other.VkCode)
+        if (others.Any(o => o.FsModifiers == newDef.FsModifiers && o.VkCode == newDef.VkCode))
         {
             SetStatus("Diese Kombination ist schon vergeben.", Theme.Warning);
             return true;
         }
 
         if (_activeButton == _btnType) _tempType = newDef;
-        else _tempEnter = newDef;
+        else if (_activeButton == _btnEnter) _tempEnter = newDef;
+        else _tempRemote = newDef;
 
         StopListening();
         return true;
@@ -1167,6 +1269,109 @@ static class NativeMethods
         }
     }
 
+    // ===== REMOTE-MODUS =====
+    // Browser-basierte Fernwartung (Datto RMM Web Remote) liest nur physische Tasten
+    // (event.code = Scan-Code) plus Modifier. Unicode-Eingaben (VK_PACKET) haben keine
+    // Taste und kein Shift -> Großbuchstaben werden klein, Sonderzeichen falsch.
+    // Hier wird jedes Zeichen deshalb als echter Tastendruck nachgebildet:
+    // Shift / AltGr (Strg+Alt) drücken, Taste mit Scan-Code drücken, alles loslassen.
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    private const uint MAPVK_VK_TO_VSC = 0;
+    private const uint MAPVK_VK_TO_CHAR = 2;
+    private const ushort VK_SHIFT_L = 0xA0;
+    private const ushort VK_CONTROL_L = 0xA2;
+    private const ushort VK_MENU_R = 0xA5; // Alt rechts = AltGr
+    private const ushort VK_SPACE = 0x20;
+
+    [DllImport("user32.dll")]
+    private static extern short VkKeyScanEx(char ch, IntPtr dwhkl);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKeyEx(uint uCode, uint uMapType, IntPtr dwhkl);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    public static IntPtr GetForegroundWindowHandle() => GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetKeyboardLayout(uint idThread);
+
+    public static IntPtr GetForegroundKeyboardLayout()
+    {
+        uint thread = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero);
+        return GetKeyboardLayout(thread);
+    }
+
+    private static INPUT KeyInput(ushort vk, IntPtr layout, bool up)
+    {
+        ushort scan = (ushort)MapVirtualKeyEx(vk, MAPVK_VK_TO_VSC, layout);
+        uint flags = up ? KEYEVENTF_KEYUP : 0;
+        if (vk == VK_MENU_R) flags |= KEYEVENTF_EXTENDEDKEY; // AltGr ist eine erweiterte Taste
+        return new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            U = new InputUnion { ki = new KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = flags } }
+        };
+    }
+
+    // false = Zeichen liegt auf keiner Taste des Layouts (Aufrufer nimmt dann Unicode)
+    public static bool SendCharAsKeystrokes(char c, IntPtr layout)
+    {
+        short res = VkKeyScanEx(c, layout);
+        if (res == -1) return false;
+
+        ushort vk = (ushort)(res & 0xFF);
+        int mods = (res >> 8) & 0xFF;
+        bool shift = (mods & 1) != 0;
+        bool altGr = (mods & 6) == 6; // Strg+Alt
+        if ((mods & 6) != 0 && !altGr) return false; // reine Strg-/Alt-Kombination: kein Textzeichen
+
+        // Tote Taste (z.B. "^", "´", "`" auf deutscher Tastatur): danach Leertaste,
+        // damit das Zeichen alleine erscheint und sich nicht mit dem nächsten verbindet
+        bool deadKey = (MapVirtualKeyEx(vk, MAPVK_VK_TO_CHAR, layout) & 0x80000000) != 0;
+
+        var inputs = new List<INPUT>();
+        if (shift) inputs.Add(KeyInput(VK_SHIFT_L, layout, false));
+        if (altGr) { inputs.Add(KeyInput(VK_CONTROL_L, layout, false)); inputs.Add(KeyInput(VK_MENU_R, layout, false)); }
+        SendBatch(inputs);
+
+        // Kurze Pausen, damit die Fernwartung den Modifier-Zustand sicher mitbekommt
+        if (inputs.Count > 0) Thread.Sleep(2);
+        SendBatch(new List<INPUT> { KeyInput(vk, layout, false), KeyInput(vk, layout, true) });
+        if (inputs.Count > 0) Thread.Sleep(2);
+
+        var release = new List<INPUT>();
+        if (altGr) { release.Add(KeyInput(VK_MENU_R, layout, true)); release.Add(KeyInput(VK_CONTROL_L, layout, true)); }
+        if (shift) release.Add(KeyInput(VK_SHIFT_L, layout, true));
+        if (deadKey)
+        {
+            release.Add(KeyInput(VK_SPACE, layout, false));
+            release.Add(KeyInput(VK_SPACE, layout, true));
+        }
+        SendBatch(release);
+        return true;
+    }
+
+    private static void SendBatch(List<INPUT> inputs)
+    {
+        if (inputs.Count == 0) return;
+        var arr = inputs.ToArray();
+        int cbSize = Marshal.SizeOf(typeof(INPUT));
+        if (SendInput((uint)arr.Length, arr, cbSize) == 0)
+        {
+            Thread.Sleep(5);
+            if (SendInput((uint)arr.Length, arr, cbSize) == 0)
+                Debug.WriteLine($"SendInput (Remote) fehlgeschlagen, Win32-Error: {Marshal.GetLastWin32Error()}");
+        }
+    }
+
     // NEU (Fix Zeilenumbrüche): Simuliert einen echten Enter-Tastendruck (VK_RETURN),
     // damit Zeilenumbrüche im getippten Text tatsächlich als solche ankommen.
     private const ushort VK_RETURN = 0x0D;
@@ -1184,7 +1389,7 @@ static class NativeMethods
                 ki = new KEYBDINPUT
                 {
                     wVk = VK_RETURN,
-                    wScan = 0,
+                    wScan = 0x1C, // Scan-Code für Enter (für Remote-Tools, die nur Scan-Codes lesen)
                     dwFlags = 0,
                     time = 0,
                     dwExtraInfo = IntPtr.Zero
