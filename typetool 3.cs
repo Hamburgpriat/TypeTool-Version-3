@@ -514,11 +514,11 @@ static class RemoteDetector
 
             NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
             using var proc = Process.GetProcessById((int)pid);
-            if (!Browsers.Contains(proc.ProcessName.ToLowerInvariant())) return false;
+            string browser = proc.ProcessName.ToLowerInvariant();
+            if (!Browsers.Contains(browser)) return false;
 
-            string url = ReadAddressBar(hwnd);
-            return urlPatterns.Any(p => !string.IsNullOrWhiteSpace(p) &&
-                                        url.Contains(p, StringComparison.OrdinalIgnoreCase));
+            return ReadAddresses(hwnd, browser).Any(url => urlPatterns.Any(p =>
+                !string.IsNullOrWhiteSpace(p) && url.Contains(p, StringComparison.OrdinalIgnoreCase)));
         }
         catch (Exception ex)
         {
@@ -527,16 +527,42 @@ static class RemoteDetector
         }
     }
 
-    private static string ReadAddressBar(IntPtr hwnd)
+    internal static IEnumerable<string> ReadAddresses(IntPtr hwnd, string browser)
     {
         var root = System.Windows.Automation.AutomationElement.FromHandle(hwnd);
-        var cond = new System.Windows.Automation.PropertyCondition(
-            System.Windows.Automation.AutomationElement.ControlTypeProperty,
+
+        if (browser == "firefox")
+        {
+            // Adresszeile = ComboBox mit fester ID, auch im Vollbild vorhanden.
+            // Das erste Eingabefeld wäre hier ein Feld der Webseite.
+            yield return ReadValue(root, System.Windows.Automation.AutomationElement.AutomationIdProperty, "urlbar-input");
+            yield break;
+        }
+
+        // Chromium: Adresszeile = erstes Eingabefeld im Browser-Rahmen
+        yield return ReadValue(root, System.Windows.Automation.AutomationElement.ControlTypeProperty,
             System.Windows.Automation.ControlType.Edit);
-        // Die Adresszeile ist das erste Eingabefeld im Browser-Rahmen
-        var edit = root.FindFirst(System.Windows.Automation.TreeScope.Descendants, cond);
-        if (edit == null) return "";
-        return edit.GetCurrentPropertyValue(System.Windows.Automation.ValuePattern.ValueProperty) as string ?? "";
+
+        // Im Vollbild fehlt die Adresszeile; dann liefert das Dokument selbst seine Adresse
+        yield return ReadValue(root, System.Windows.Automation.AutomationElement.ControlTypeProperty,
+            System.Windows.Automation.ControlType.Document);
+    }
+
+    private static string ReadValue(System.Windows.Automation.AutomationElement root,
+        System.Windows.Automation.AutomationProperty property, object value)
+    {
+        var cond = new System.Windows.Automation.PropertyCondition(property, value);
+
+        // Browser bauen den UI-Automation-Baum evtl. erst bei der ersten Abfrage auf
+        var elapsed = Stopwatch.StartNew();
+        for (int attempt = 0; attempt < 3 && elapsed.ElapsedMilliseconds < 500; attempt++)
+        {
+            if (attempt > 0) Thread.Sleep(100);
+            var field = root.FindFirst(System.Windows.Automation.TreeScope.Descendants, cond);
+            if (field?.GetCurrentPropertyValue(System.Windows.Automation.ValuePattern.ValueProperty) is string text && text.Length > 0)
+                return text;
+        }
+        return "";
     }
 }
 
@@ -1277,13 +1303,12 @@ static class NativeMethods
     // Shift / AltGr (Strg+Alt) drücken, Taste mit Scan-Code drücken, alles loslassen.
     private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint MAPVK_VK_TO_VSC = 0;
-    private const uint MAPVK_VK_TO_CHAR = 2;
     private const ushort VK_SHIFT_L = 0xA0;
     private const ushort VK_CONTROL_L = 0xA2;
     private const ushort VK_MENU_R = 0xA5; // Alt rechts = AltGr
     private const ushort VK_SPACE = 0x20;
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern short VkKeyScanEx(char ch, IntPtr dwhkl);
 
     [DllImport("user32.dll")]
@@ -1321,6 +1346,21 @@ static class NativeMethods
         };
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int ToUnicodeEx(uint wVirtKey, uint wScanCode, byte[] lpKeyState,
+        [Out] char[] pwszBuff, int cchBuff, uint wFlags, IntPtr dwhkl);
+
+    // Prüft die Taste MIT Modifiern: "^" ist tot, "°" (Shift + dieselbe Taste) dagegen nicht
+    private static bool IsDeadKey(ushort vk, bool shift, bool altGr, IntPtr layout)
+    {
+        var state = new byte[256];
+        if (shift) state[VK_SHIFT] = 0x80;
+        if (altGr) { state[VK_CONTROL] = 0x80; state[VK_MENU] = 0x80; }
+        uint scan = MapVirtualKeyEx(vk, MAPVK_VK_TO_VSC, layout);
+        // Flag 4: Tastaturzustand von Windows nicht verändern (ab Windows 10 1607)
+        return ToUnicodeEx(vk, scan, state, new char[8], 8, 4, layout) < 0;
+    }
+
     // false = Zeichen liegt auf keiner Taste des Layouts (Aufrufer nimmt dann Unicode)
     public static bool SendCharAsKeystrokes(char c, IntPtr layout)
     {
@@ -1335,7 +1375,7 @@ static class NativeMethods
 
         // Tote Taste (z.B. "^", "´", "`" auf deutscher Tastatur): danach Leertaste,
         // damit das Zeichen alleine erscheint und sich nicht mit dem nächsten verbindet
-        bool deadKey = (MapVirtualKeyEx(vk, MAPVK_VK_TO_CHAR, layout) & 0x80000000) != 0;
+        bool deadKey = IsDeadKey(vk, shift, altGr, layout);
 
         var inputs = new List<INPUT>();
         if (shift) inputs.Add(KeyInput(VK_SHIFT_L, layout, false));
